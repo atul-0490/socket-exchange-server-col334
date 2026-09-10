@@ -3,7 +3,7 @@ PORT     ?= 5000
 TRADER   ?= alice
 INST     ?= JNST
 COUNT    ?= 10000
-ZIP      := A2.zip
+ZIP      := socket-exchange-submission.zip
 
 LAUNCHERS := server/run-server client/run-trader client/run-market-data
 

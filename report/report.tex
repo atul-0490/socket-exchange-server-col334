@@ -1,0 +1,501 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{array}
+\usepackage{float}
+
+\hypersetup{colorlinks=true,linkcolor=black,urlcolor=blue,citecolor=black}
+\graphicspath{{figures/}}
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{COL334 Assignment 2}
+\rhead{The Socket Exchange}
+\cfoot{\thepage}
+\setlength{\headheight}{14pt}
+
+\title{\textbf{Assignment 2: The Socket Exchange}\\[0.4em]
+\large Course: COL334}
+\author{Aarohi Yadav\\
+Atul Kumar}
+\date{September 2026}
+
+\begin{document}
+
+\begin{titlepage}
+\centering
+\vspace*{2.2cm}
+{\LARGE \textbf{Assignment 2}}\\[0.4cm]
+{\Large The Socket Exchange}\\[1.2cm]
+{\large Course: COL334}\\[2.2cm]
+{\large Submitted by}\\[0.6cm]
+\begin{tabular}{ll}
+Aarohi Yadav \\
+Atul Kumar \\
+\end{tabular}\\[1.8cm]
+{\large Instructor}\\[0.3cm]
+Prof.\ Piyush Kumar Sharma\\[2.2cm]
+Indian Institute of Technology Delhi\\
+\vspace*{\fill}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+\section{Overview}
+This report describes our implementation of a simplified trading exchange over TCP and the experiments in the assignment handout.
+The system consists of an Exchange Server, Trader Clients, and Market-Data Clients.
+All processes run inside a single FreeBSD 15.1 virtual machine and communicate using TCP sockets on \texttt{127.0.0.1:5000}.
+
+The implementation is in Python~3.
+Launchers \texttt{server/run-server}, \texttt{client/run-trader}, and \texttt{client/run-market-data} use \texttt{exec} as required.
+Experiments were run with the provided \texttt{experiment.py} harness.
+The first \texttt{Disconnect \ldots recv\_error} / \texttt{accept() failed} line in a run is the harness \texttt{wait\_for\_server()} probe (connect then RST) and is not part of the experiment.
+
+\section{Implementation}
+\subsection{System architecture}
+The Exchange Server listens on one TCP port and keeps a persistent connection per client.
+Trader clients send \texttt{LOGIN}, \texttt{BUY}, \texttt{SELL}, \texttt{CANCEL}, and \texttt{QUIT}.
+Market-data clients send \texttt{SUBSCRIBE} / \texttt{UNSUBSCRIBE} and receive \texttt{TRADE} notifications.
+Clients do not talk to each other.
+
+\subsection{Concurrency and I/O}
+The server is a single process and a single thread.
+Sockets are non-blocking.
+The event loop uses FreeBSD \texttt{kqueue()}/\texttt{kevent}: the listen socket and every client fd are registered for read, and a client is registered for write only while it has pending outbound bytes.
+
+We chose \texttt{kqueue()} because the assignment allows it, it reports only ready events (unlike scanning every fd with \texttt{poll()}), and Experiment~4 requires that an idle client must not stall others.
+A blocking \texttt{recv()} per connection, or a thread per connection, would fail that experiment or scale poorly for the bonus.
+
+Trader and market-data clients use \texttt{select()} on stdin and the socket so asynchronous server messages are not delayed by keyboard input.
+
+\subsection{TCP message framing}
+TCP is a byte stream.
+The protocol uses newline (\texttt{\textbackslash n}) as the message delimiter.
+Each connection has a \texttt{LineBuffer} that accumulates \texttt{recv()} chunks until a complete line is present.
+
+\subsection{Output buffering}
+If \texttt{send()} returns \texttt{EAGAIN}, remaining bytes stay in a per-client \texttt{send\_buf} (capped at 8~MiB).
+\texttt{kqueue} write interest is enabled until the buffer drains.
+A slow market-data client therefore cannot block \texttt{BUY}/\texttt{SELL} handling for other clients (Experiment~7).
+
+\subsection{Order matching}
+Instruments are \texttt{JNST} and \texttt{IMCT}.
+A resting order matches an incoming opposite-side order on the same instrument at the \emph{same} integer price.
+Traded quantity is $\min(q_{\mathrm{buy}}, q_{\mathrm{sell}})$.
+Partial fills leave the remainder on the book.
+Resting orders survive trader TCP close, as required.
+
+\section{Experiment 1: Listening and Connected Sockets}
+\subsection{Objective}
+After the client has connected, identify the TCP sockets associated with the Exchange Server, and explain how the listening socket differs from the socket representing the connection to the client.
+
+\subsection{Procedure}
+\begin{verbatim}
+python3 experiment.py 1
+\end{verbatim}
+After ``The client connection is now established and idle'':
+\begin{verbatim}
+sockstat -4cl | grep -E 'ADDRESS|5000'
+netstat -an -p tcp | grep 5000
+\end{verbatim}
+
+\subsection{Observation}
+The server (PID 3764) had two sockets on port 5000:
+a listen socket (fd~3, foreign address \texttt{*:*}),
+and a connected socket (fd~5) to \texttt{127.0.0.1:36490}.
+\texttt{netstat} reported \texttt{LISTEN} for the first and \texttt{ESTABLISHED} for both ends of the second.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{exp1.png}
+\caption{Experiment 1: \texttt{sockstat} and \texttt{netstat} showing LISTEN vs ESTABLISHED.}
+\end{figure}
+
+\subsection{Answer}
+After the client connects, the Exchange Server has two TCP sockets: a listening socket (PID 3764, fd 3) bound to 127.0.0.1:5000 with no foreign endpoint and state LISTEN, and a connected socket (PID 3764, fd 5) with local address 127.0.0.1:5000 and peer 127.0.0.1:36490 in ESTABLISHED state. The listening socket accepts new connections, whereas the connected socket represents the established TCP connection used to communicate with that client.
+
+\section{Experiment 2: Observing TCP Connection States}
+\subsection{Objective}
+How does the TCP state of the client--server connection change during its lifetime, and what events cause the observed state changes?
+
+\subsection{Procedure}
+\begin{verbatim}
+PYTHONUNBUFFERED=1 python3 experiment.py 2
+\end{verbatim}
+A one-second \texttt{netstat} loop recorded states during Phase~1 (connected, $\sim$10~s) and Phase~2 (after client \texttt{close()}, $\sim$15~s):
+\begin{verbatim}
+netstat -an -p tcp | grep 5000
+\end{verbatim}
+
+\subsection{Observation}
+Phase~1: both directions \texttt{ESTABLISHED}, plus \texttt{LISTEN} (client port 36339 in the screenshots).
+Phase~2: after the harness closed the client, the ESTABLISHED pair disappeared and only \texttt{LISTEN} remained.
+On this loopback path \texttt{TIME\_WAIT} was not observed.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{exp2_1.png}
+\caption{Experiment 2, Phase 1: client--server pair ESTABLISHED; listen socket remains.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{exp2_2.png}
+\caption{Experiment 2, Phase 2: after client close(), only LISTEN remains.}
+\end{figure}
+
+\subsection{Answer}
+While the client is connected, the client--server socket pair is in ESTABLISHED state at both endpoints, while the server's listening socket remains in LISTEN. When the harness closes the client connection, the established socket pair disappears, and after the teardown only the server's listening socket remains. This shows that the listening socket is independent of any individual client connection and continues to accept new connections after the client connection is closed.
+
+\section{Experiment 3: TCP as a Byte Stream}
+\subsection{Objective}
+Does the Exchange Server receive the application-level message as one complete unit, or can the message be received in multiple pieces? What does this show about TCP and application message boundaries?
+
+\subsection{Procedure}
+The harness does not pass \texttt{--debug}, so debug logging was enabled with an environment variable inherited by \texttt{run-server}:
+\begin{verbatim}
+EXCHANGE_DEBUG=1 PYTHONUNBUFFERED=1 python3 experiment.py 3
+\end{verbatim}
+The harness sent one \texttt{LOGIN experiment\_trader\textbackslash n} as four TCP writes (\texttt{LOGIN }, \texttt{experiment}, \texttt{\_trader}, \texttt{\textbackslash n}).
+
+\subsection{Observation}
+Four \texttt{recv()} calls delivered the four pieces.
+Only after the newline did the server log a complete message and accept the login.
+(Client~1 \texttt{recv\_error} is the probe.)
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{exp3.png}
+\caption{Experiment 3: four \texttt{recv()} chunks, then one assembled \texttt{LOGIN} line.}
+\end{figure}
+
+\subsection{Answer}
+The Exchange Server can receive one application-level message in multiple pieces: four \texttt{recv()} calls delivered \texttt{LOGIN }, \texttt{experiment}, \texttt{\_trader}, and \texttt{\textbackslash n}, and only after the newline did it parse the complete \texttt{LOGIN experiment\_trader}. TCP is a byte stream with no application message boundaries; the application (newline framing) must reassemble the message.
+
+\section{Experiment 4: One Client Should Not Stall the Others}
+\subsection{Objective}
+When Client~1 remains connected but sends no data, can the Exchange Server still accept and service Client~2? Which server operation determines the answer?
+
+\subsection{Procedure}
+\begin{verbatim}
+PYTHONUNBUFFERED=1 python3 experiment.py 4
+\end{verbatim}
+Client~1 sent an incomplete \texttt{LOGIN blocked\_client} (no newline) and stayed silent.
+Client~2 sent \texttt{LOGIN active\_client\textbackslash n}.
+While the experiment was holding:
+\begin{verbatim}
+sockstat -4cl | grep -E 'ADDRESS|5000'
+netstat -an -p tcp | grep 5000
+procstat -kk <server-pid>
+\end{verbatim}
+
+\subsection{Observation}
+Client~2 received \texttt{'OK'} in 0.002~s.
+Both connections remained \texttt{ESTABLISHED}.
+\texttt{procstat -kk} on the server showed \texttt{kqueue\_kevent} / \texttt{kern\_kevent}, not a blocking \texttt{recv} on Client~1.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{exp4_1.png}
+\caption{Experiment 4: Client~2 \texttt{OK} in 0.002~s while Client~1 stays silent.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{exp4_2.png}
+\caption{Experiment 4: two ESTABLISHED connections; server blocked in \texttt{kevent}.}
+\end{figure}
+
+\subsection{Answer}
+While Client 1 remained connected with an incomplete application message, Client 2 was accepted and received `OK' in only 0.002 seconds. \texttt{netstat} showed both client-server connections in ESTABLISHED state, while \texttt{procstat -kk} showed the server in the kqueue/kevent event-wait path rather than waiting for Client 1's application data. Thus, a silent Client 1 does not prevent the server from servicing another ready connection.
+
+\section{Experiment 5: Multiple Clients and I/O Multiplexing (optional)}
+\subsection{Objective}
+At a particular point during the experiment, which client connections are actually ready for the server to service, and what evidence shows this?
+
+\subsection{Procedure}
+\begin{verbatim}
+PYTHONUNBUFFERED=1 python3 experiment.py 5
+\end{verbatim}
+Five connections were created; harness clients 1, 3, and 5 sent \texttt{LOGIN}; 2 and 4 stayed idle.
+During the observation window:
+\begin{verbatim}
+sockstat -4cl | grep -E 'ADDRESS|5000'
+netstat -an -p tcp | grep 5000
+procstat -kk <server-pid>
+\end{verbatim}
+
+\subsection{Observation}
+All five pairs were \texttt{ESTABLISHED} plus \texttt{LISTEN} (server PID 8654).
+Every \emph{server-side} Recv-Q was 0.
+Client Recv-Q was 3 on ports 39975, 26920, and 65266 (clients 1, 3, and 5; unread \texttt{OK\textbackslash n}) and 0 on idle clients 2 and 4 (17755, 51035).
+\texttt{procstat -kk} showed \texttt{kqueue\_kevent}.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{exp5_a.png}
+\caption{Experiment 5: clients 1, 3, and 5 send \texttt{LOGIN}; 2 and 4 stay idle.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{exp5_b.png}
+\caption{Experiment 5: five ESTABLISHED sockets; Recv-Q 3 only on 1/3/5; server in \texttt{kevent}.}
+\end{figure}
+
+\subsection{Answer}
+At the observation snapshot, all five TCP connections were still ESTABLISHED, but the server-side Recv-Q was 0 for every connection, so there was no application data queued for the server to read at that instant. Clients 1, 3, and 5 had previously sent application data; their client-side Recv-Q values of 3 show unread response data, while clients 2 and 4 remained idle. The server's \texttt{procstat -kk} output shows it waiting in the kqueue/kevent path, demonstrating that it can wait for readiness across multiple connections rather than blocking on one idle client.
+
+\section{Experiment 6: FIN vs.\ RST}
+\subsection{Objective}
+How does an abrupt client termination differ from the orderly shutdown? Identify the TCP event on the wire and the corresponding server-socket behaviour.
+
+\subsection{Procedure}
+\texttt{tcpdump} was started first:
+\begin{verbatim}
+sudo tcpdump -i lo0 -n -v tcp port 5000
+PYTHONUNBUFFERED=1 python3 experiment.py 6
+\end{verbatim}
+Part~A uses \texttt{SHUT\_WR} (FIN). Part~B uses \texttt{SO\_LINGER} with timeout 0 (RST).
+The first RST in the dump is the harness probe and was ignored.
+Loopback ``bad cksum'' lines are checksum offload and were ignored.
+
+\subsection{Observation}
+Part~A (port 18035): \texttt{Flags [F.]}, then ACK, then the server's FIN; the server logged \texttt{peer\_closed} (\texttt{recv()} returned 0).
+Part~B (port 12753): handshake then \texttt{Flags [R.]}; the server logged \texttt{recv\_error}.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{exp6_1.png}
+\caption{Experiment 6 Part A: orderly client; server logs \texttt{peer\_closed}.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{exp6_2.png}
+\caption{Experiment 6 Part A: \texttt{tcpdump} FIN (\texttt{[F.]}) from port 18035.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{exp6_3.png}
+\caption{Experiment 6 Part B: \texttt{tcpdump} RST (\texttt{[R.]}) from port 12753.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{exp6_4.png}
+\caption{Experiment 6 Part B: abortive client; server logs \texttt{recv\_error}.}
+\end{figure}
+
+\subsection{Answer}
+In the orderly case, the client initiates TCP termination with a FIN (Flags [F.] from port 18035), and the server subsequently sends its own FIN, with ACKs completing the orderly teardown. The server logs \texttt{peer\_closed}. In the abortive case, the client sends a TCP RST (Flags [R.] from port 12753), after which the server's \texttt{recv()} reports an error and logs \texttt{recv\_error}. Thus, FIN provides an orderly connection shutdown, whereas RST aborts the connection without the normal FIN-based teardown.
+
+\section{Experiment 7: Backpressure and the Slow Receiver}
+\subsection{Objective}
+How does the TCP connection to the slow client behave as it stops reading, and does this affect communication with other clients?
+
+\subsection{Procedure}
+\begin{verbatim}
+PYTHONUNBUFFERED=1 python3 experiment.py 7
+\end{verbatim}
+After ``Generated 5000 matching trades'' (the harness is silent for a few minutes while draining replies):
+\begin{verbatim}
+sockstat -4cl | grep -E 'ADDRESS|5000'
+netstat -an -p tcp | grep 5000
+\end{verbatim}
+
+\subsection{Observation}
+Normal market-data client: \texttt{127.0.0.1:13009}.
+Slow market-data client: \texttt{127.0.0.1:16764}.
+\texttt{netstat} Recv-Q was 85000 on the slow client and 0 on the normal client.
+Server-side Recv-Q/Send-Q toward both market-data clients and the traders were 0.
+All 5000 trades completed.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{exp7_1.png}
+\caption{Experiment 7: 5000 trades generated; slow MD port 16764, normal 13009.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{exp7_2.png}
+\caption{Experiment 7: slow-client Recv-Q 85000; normal-client Recv-Q 0.}
+\end{figure}
+
+\subsection{Answer}
+As the slow market-data client stops reading, unread \texttt{TRADE} bytes pile up in its TCP receive buffer (Recv-Q 85000 on port 16764). The normal client's Recv-Q stays 0 because it keeps draining. The server still completed all 5000 matching trades and the trader/normal-MD queues stayed empty, so the slow receiver did not stop the server from communicating with the other clients (non-blocking sockets + \texttt{kqueue}).
+
+\section{Experiment 8: Unexpected Client Disconnection}
+\subsection{Objective}
+When a client disappears unexpectedly while the server is communicating with it, what happens to that TCP connection, and what evidence shows how the server detects the failure?
+
+\subsection{Procedure}
+\texttt{tcpdump} on \texttt{lo0} port 5000, then:
+\begin{verbatim}
+PYTHONUNBUFFERED=1 python3 experiment.py 8
+\end{verbatim}
+The harness SIGKILLs a helper market-data process.
+\texttt{sockstat} was recorded after ``The client process has disappeared.''
+
+\subsection{Observation}
+Surviving MD: port 12482 (still in \texttt{sockstat}).
+Helper MD: port 36250, server client~5.
+At the kill the server logged \texttt{Disconnect client 5 (market): peer\_closed} (\texttt{recv()} returned 0).
+After the kill, \texttt{sockstat} showed listen + 12482, 13329, 49063 only---36250 was gone.
+The traders and surviving MD remained ESTABLISHED; post-kill trades continued.
+The \texttt{tcpdump} screenshot at 23:58:57 shows \texttt{[F.]} on 12482/13329/49063, which is end-of-experiment close of the \emph{surviving} sockets, not the helper (already gone).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{exp8_1.png}
+\caption{Experiment 8: SIGKILL of helper; \texttt{Disconnect client 5 \ldots peer\_closed}.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{exp8_2.png}
+\caption{Experiment 8: after the kill, helper 36250 is absent; surviving MD 12482 remains.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{exp8_3.png}
+\caption{Experiment 8: later \texttt{tcpdump} FINs on surviving MD/traders at experiment cleanup.}
+\end{figure}
+
+\subsection{Answer}
+SIGKILL of the helper closed its socket (port 36250). That connection disappeared from \texttt{sockstat} while the surviving MD (12482) and both traders stayed ESTABLISHED. The server detected it when \texttt{recv()} returned 0 and logged \texttt{peer\_closed} (kernel FIN after the process vanished). \texttt{kqueue} made that socket readable; the other clients were unaffected.
+
+\section{Implementation Decisions}
+\subsection{Concurrency and I/O}
+The Exchange Server uses \textbf{one thread, non-blocking sockets, and \texttt{kqueue()}}.
+Reasons:
+\begin{itemize}[leftmargin=1.4em]
+\item Experiment~4 fails if \texttt{recv()} blocks on an incomplete line.
+\item \texttt{kqueue} is the FreeBSD-native multiplexer and is $O(\textrm{ready events})$.
+\item \texttt{select()} is typically capped near 1024 fds, which is unusable for the bonus.
+\item A thread per connection would make 70k idle connections expensive.
+\end{itemize}
+
+\subsection{Other networking decisions}
+\begin{itemize}[leftmargin=1.4em]
+\item Newline framing with a per-client line buffer (Experiment~3).
+\item Per-client send buffers and write-side \texttt{kqueue} (Experiment~7).
+\item \texttt{SO\_REUSEADDR}, large listen backlog (capped by \texttt{kern.ipc.somaxconn}), \texttt{TCP\_NODELAY} on accepted sockets.
+\item Exact-price matching only; no balances or position checks.
+\item Bonus idle generator (\texttt{src/generate\_clients.py}) opens TCP connections and sends no application bytes; it binds explicit source ports and uses local addresses from \texttt{ifconfig}.
+\end{itemize}
+
+\section{Conclusion}
+The experiments show that a listening socket is distinct from an accepted connection; that ESTABLISHED teardown leaves LISTEN in place; that TCP does not preserve message boundaries; that \texttt{kqueue} lets the server service ready sockets while others are idle or slow; and that FIN versus RST appear as \texttt{peer\_closed} versus \texttt{recv\_error}.
+Unexpected process death is visible as the helper fd disappearing and \texttt{recv()} returning 0.
+
+\section{Bonus: Connection Scalability and I/O Design}
+\subsection{Client generator}
+Idle connections are created by \texttt{src/generate\_clients.py} (no \texttt{LOGIN}/\texttt{BUY}/\texttt{TRADE}):
+\begin{verbatim}
+./server/run-server --quiet 127.0.0.1 5000
+python3 src/generate_clients.py 127.0.0.1 5000 10000
+python3 src/generate_clients.py 127.0.0.1 5000 40000
+python3 src/generate_clients.py 127.0.0.1 5000 70000
+\end{verbatim}
+Measurements were taken only after \texttt{Established N idle connections} / \texttt{Holding}.
+
+\subsection{Kernel limits}
+Default VM limits could not hold $70{,}000\times 2$ file descriptors.
+The assignment allows changing kernel limits if original value, new value, and purpose are documented.
+
+\begin{center}
+\begin{tabular}{lrrr}
+\toprule
+Parameter & Original & New & Purpose \\
+\midrule
+\texttt{kern.maxfiles} & 129841 & 300000 & room for $70\mathrm{k}\times 2$ fds \\
+\texttt{kern.maxfilesperproc} & 116856 & 250000 & per-process fd ceiling \\
+\texttt{kern.ipc.maxsockets} & 129841 & 300000 & socket table \\
+\texttt{kern.ipc.somaxconn} & 128 & 4096 & accept backlog \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Hard \texttt{RLIMIT\_NOFILE} on the login class remained 116856 (soft \texttt{ulimit -n 200000} was not permitted). That per-process hard limit is still above 70k, so each of the two processes could hold its half of the connections.
+
+\subsection{Resource table}
+Values at 10k, 40k, and 70k while connections were held (PID 12492) come from the screenshots.
+\texttt{procstat -f} was mistyped as the literal string \texttt{PID} in those shots; server fd counts below use $N+8$ from the instrumented run (listen + extras).
+\texttt{ps} \%CPU is $\approx 0$ while idle-holding.
+\texttt{netstat -m} cluster use stayed $\sim$2k~/~253245 at every step; TCP send/recv space stayed 32768/65536 (limits, not per-socket commit).
+
+\begin{center}
+\small
+\begin{tabular}{rrrrrrr}
+\toprule
+Idle & RSS (KB) & VSZ (KB) & CPU\% & Server FDs & \texttt{openfiles} & \texttt{maxfiles} \\
+\midrule
+10{,}000 & 26172 & 40444 & 0.0 & $\sim$10008 & 20313 & 300000 \\
+20{,}000 & 36124 & 49720 & 8.3 & 20008 & 40325 & 300000 \\
+30{,}000 & 47396 & 62520 & 5.9 & 30008 & 60325 & 300000 \\
+40{,}000 & 55460 & 70652 & 0.0 & $\sim$40008 & 80306 & 300000 \\
+50{,}000 & 69924 & 89144 & 4.9 & 50008 & 100325 & 300000 \\
+60{,}000 & 78596 & 97336 & 4.5 & 60008 & 120325 & 300000 \\
+70{,}000 & 84416 & 100348 & 0.0 & $\sim$70008 & 140313 & 300000 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Without the \texttt{sysctl} change, the same generator failed at about 61{,}511 connections with \texttt{ENFILE} (\texttt{kern.openfiles} $\approx$ 120329~/~129841).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{exp9_10k.png}
+\caption{Bonus: 10{,}000 idle connections held; RSS 26172~KB; \texttt{kern.openfiles} 20313.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{exp9_40k.png}
+\caption{Bonus: 40{,}000 idle connections held; RSS 55460~KB; \texttt{kern.openfiles} 80306.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{exp9_70k.png}
+\caption{Bonus: 70{,}000 idle connections held; RSS 84416~KB; \texttt{kern.openfiles} 140313.}
+\end{figure}
+
+\subsection{Bonus questions}
+\paragraph{1. Did the server maintain every requested count?}
+With the raised limits, yes for 10k through 70k (screenshots show \texttt{Established 10000/40000/70000}).
+On the default \texttt{kern.maxfiles=129841} the first failure was on the way to 70k, at about 61k, with \texttt{ENFILE}.
+
+\paragraph{2. First significant bottleneck}
+The first bottleneck was the system-wide open-file/socket limit (\texttt{kern.maxfiles} / \texttt{kern.ipc.maxsockets}), not RAM or CPU.
+Evidence: RSS at 70k is only $\sim$84~MB; mbuf clusters stayed far below 253245; one process could hold 70k fds, but two processes (client generator + server) need $\sim$140k system fds.
+
+\paragraph{3. How I/O design contributes}
+The server does not use a thread or process per connection.
+It uses non-blocking sockets and \texttt{kqueue()} in one thread.
+Idle connections cost one \texttt{Client} object plus one kernel socket; \texttt{kqueue} sleeps until an fd is ready.
+
+\paragraph{4. Would changing the I/O mechanism help?}
+\texttt{kqueue} vs \texttt{poll()} does not raise \texttt{kern.maxfiles}.
+\texttt{select()} is worse (fd set size).
+Thread-per-connection would use more RAM.
+The fix for 70k on this VM was raising kernel fd/socket limits, which the handout allows if documented.
+
+\paragraph{5. Quantified trade-off}
+At 60--70k idle connections, RSS stays under 90~MB with \texttt{kqueue}.
+After setting \texttt{kern.maxfiles} and \texttt{kern.ipc.maxsockets} to 300000, 70{,}000 idle TCP connections were held simultaneously.
+
+\end{document}
