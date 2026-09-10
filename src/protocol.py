@@ -1,4 +1,3 @@
-# Shared protocol bits. TCP doesn't keep message boundaries, so we split on \n.
 from __future__ import annotations
 
 import re
@@ -7,10 +6,10 @@ from typing import Optional
 NEWLINE = b"\n"
 MAX_LINE_BYTES = 4096
 
-INSTRUMENTS = frozenset({"JNST", "IMCT"})  # only these two exist
+INSTRUMENTS = frozenset({"JNST", "IMCT"})
 
 MIN_QTY_PRICE = 1
-MAX_INT = 2_147_483_647  # spec: 1 .. 2^31-1
+MAX_INT = 2_147_483_647
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
@@ -36,8 +35,6 @@ def encode_line(message: str) -> bytes:
 
 
 class LineBuffer:
-    """Stick recv() chunks together until we see a full line."""
-
     def __init__(self) -> None:
         self._buf = bytearray()
 
@@ -51,7 +48,7 @@ class LineBuffer:
         while True:
             idx = self._buf.find(NEWLINE)
             if idx < 0:
-                # incomplete line; wait for the next recv
+
                 if len(self._buf) > MAX_LINE_BYTES:
                     self._buf.clear()
                     raise ProtocolError("line_too_long")
@@ -63,7 +60,7 @@ class LineBuffer:
             if len(raw) > MAX_LINE_BYTES:
                 raise ProtocolError("line_too_long")
 
-            # Windows clients might send \r\n; the protocol only cares about \n
+
             text = raw.decode("utf-8", errors="replace").rstrip("\r")
             messages.append(text)
 
@@ -71,7 +68,7 @@ class LineBuffer:
 
 
 def parse_positive_int(token: str, name: str) -> int:
-    # reject "-1" / "01abc" the cheap way; spec wants a plain decimal
+
     if not token or token[0] == "-":
         raise ProtocolError(f"invalid_{name}")
     if not token.isdigit():
@@ -83,7 +80,7 @@ def parse_positive_int(token: str, name: str) -> int:
 
 
 def parse_order_id(token: str) -> int:
-    # order ids start at 0, unlike qty/price which must be >= 1
+
     if not token or token[0] == "-":
         raise ProtocolError("invalid_order_id")
     if not token.isdigit():
@@ -115,5 +112,5 @@ def parse_command(line: str) -> tuple[str, list[str]]:
     parts = line.split()
     if not parts:
         raise ProtocolError("empty_message")
-    command = parts[0].upper()  # LOGIN / login / Login are the same
+    command = parts[0].upper()
     return command, parts

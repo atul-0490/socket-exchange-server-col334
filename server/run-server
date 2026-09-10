@@ -1,4 +1,3 @@
 #!/bin/sh
-# exec so the launcher is replaced by python (experiment.py needs the real pid)
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 exec python3 "$ROOT/src/server.py" "$@"

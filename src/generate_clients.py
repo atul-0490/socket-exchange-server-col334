@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# Bonus: open a pile of idle TCP connections and don't send LOGIN/BUY/etc.
 from __future__ import annotations
 
 import argparse
@@ -14,11 +12,11 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 SOURCE_PORT_MIN = 1024
-SOURCE_PORT_MAX = 65535  # skip well-known ports
+SOURCE_PORT_MAX = 65535
 
 
 def discover_source_ips() -> list[str]:
-    # 127.0.0.1 plus whatever ifconfig shows (need extra IPs past ~64k ports)
+
     ips: list[str] = []
     try:
         out = subprocess.check_output(["ifconfig", "-a"], text=True)
@@ -37,14 +35,14 @@ def discover_source_ips() -> list[str]:
 
     if "127.0.0.1" in ips:
         ips.remove("127.0.0.1")
-        ips.insert(0, "127.0.0.1")  # loopback first; extra aliases come after
+        ips.insert(0, "127.0.0.1")
     elif "127.0.0.1" not in ips:
         ips.insert(0, "127.0.0.1")
     return ips
 
 
 def iter_source_endpoints(dest_host: str, dest_port: int, source_ips: list[str]):
-    # one (ip, port) per 4-tuple; skip binding the same port we're connecting to
+
     for ip in source_ips:
         for port in range(SOURCE_PORT_MIN, SOURCE_PORT_MAX + 1):
             if ip == dest_host and port == dest_port:
@@ -87,10 +85,10 @@ class IdleClientPool:
                 return False
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                sock.bind((src_ip, src_port))  # pick the local 4-tuple ourselves
+                sock.bind((src_ip, src_port))
                 sock.settimeout(3.0)
                 sock.connect((self.host, self.port))
-                sock.settimeout(None)  # hold forever after it connects
+                sock.settimeout(None)
             except OSError as exc:
                 sock.close()
                 err = getattr(exc, "errno", None)
@@ -98,7 +96,7 @@ class IdleClientPool:
                     getattr(socket, "EADDRINUSE", 48),
                     getattr(socket, "EADDRNOTAVAIL", 49),
                 ):
-                    continue  # that local port is taken, try the next one
+                    continue
                 if err in (
                     getattr(socket, "ECONNRESET", 54),
                     getattr(socket, "ECONNREFUSED", 61),
@@ -113,13 +111,13 @@ class IdleClientPool:
                         )
                         return False
                     time.sleep(0.05 * min(self._overflow_streak, 10))
-                    continue  # listen queue full; retry after a short pause
+                    continue
                 self.last_error = f"{exc} (while connecting from {src_ip}:{src_port})"
                 return False
 
             self.sockets.append(sock)
             self._overflow_streak = 0
-            return True  # keep the fd open; that's the whole point
+            return True
 
     def connect_many(self, target: int, progress_every: int = 1000) -> int:
         start = time.monotonic()
@@ -127,7 +125,7 @@ class IdleClientPool:
             if not self.connect_one():
                 break
 
-            # slow down a bit so somaxconn doesn't drop SYNs
+
             if self.count >= 20000 and self.count % 50 == 0:
                 time.sleep(0.01)
             if progress_every and self.count % progress_every == 0:
@@ -167,7 +165,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def _raise_nofile(wanted: int = 200000) -> int:
-    # soft ulimit is 1024 on the VM; raise it to the hard cap if we can
+
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if os.geteuid() == 0:
         try:
@@ -199,7 +197,7 @@ def main() -> None:
     print(f"RLIMIT_NOFILE={nfiles}")
     print(f"Source IPs: {', '.join(pool.source_ips)}")
     print(f"Connecting {args.count} idle TCP clients to {args.host}:{args.port}")
-    print("No application-level data will be sent.")  # idle TCP only, no LOGIN
+    print("No application-level data will be sent.")
     print()
 
     try:
@@ -226,7 +224,7 @@ def main() -> None:
         else:
             print("Holding connections. Press Ctrl-C to close them.")
             while True:
-                time.sleep(60)  # just keep the process (and the sockets) alive
+                time.sleep(60)
     except KeyboardInterrupt:
         print("\nClosing connections...")
     finally:

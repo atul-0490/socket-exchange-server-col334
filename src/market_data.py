@@ -1,11 +1,9 @@
-#!/usr/bin/env python3
-# Market-data client. Optional instruments on the CLI become SUBSCRIBE lines.
 from __future__ import annotations
 
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # find protocol.py next to us
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from client_io import connect, run_session
 from protocol import INSTRUMENTS, ProtocolError, parse_instrument
@@ -50,7 +48,7 @@ def main() -> None:
         )
     print("Type SUBSCRIBE / UNSUBSCRIBE / QUIT. Incoming TRADEs print here.", flush=True)
 
-    # if they passed JNST IMCT on the command line, subscribe up front
+
     initial = [f"SUBSCRIBE {inst}" for inst in instruments]
     run_session(sock, initial_commands=initial)
     try:

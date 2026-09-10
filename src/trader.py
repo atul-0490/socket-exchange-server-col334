@@ -1,11 +1,9 @@
-#!/usr/bin/env python3
-# Trader client. LOGIN is sent for you; after that you type BUY/SELL/CANCEL.
 from __future__ import annotations
 
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # find protocol.py next to us
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from client_io import connect, run_session
 from protocol import ProtocolError, parse_username
@@ -37,7 +35,7 @@ def main() -> None:
     sock = connect(host, port)
     print(f"Connected to {host}:{port} as trader {username}.", flush=True)
     print("Type protocol messages (BUY, SELL, CANCEL, QUIT).", flush=True)
-    run_session(sock, initial_commands=[f"LOGIN {username}"])  # send LOGIN for them
+    run_session(sock, initial_commands=[f"LOGIN {username}"])
     try:
         sock.close()
     except OSError:

@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# Exchange server: one thread, non-blocking sockets, kqueue.
 from __future__ import annotations
 
 import os
@@ -29,10 +27,9 @@ from protocol import (
 )
 
 
-# FreeBSD still caps listen() at kern.ipc.somaxconn anyway.
 LISTEN_BACKLOG = 8192
 RECV_SIZE = 4096
-MAX_SEND_BUF = 8 * 1024 * 1024  # drop a slow client before we eat all RAM
+MAX_SEND_BUF = 8 * 1024 * 1024
 MAX_KEVENTS = 64
 
 ROLE_TRADER = "trader"
@@ -58,8 +55,8 @@ class Client:
     client_id: int
     sock: socket.socket
     addr: tuple
-    recv_buf: LineBuffer = field(default_factory=LineBuffer)  # leftover bytes until \n
-    send_buf: bytearray = field(default_factory=bytearray)  # unsent replies
+    recv_buf: LineBuffer = field(default_factory=LineBuffer)
+    send_buf: bytearray = field(default_factory=bytearray)
     role: Optional[str] = None
     username: Optional[str] = None
     subscriptions: set[str] = field(default_factory=set)
@@ -81,12 +78,12 @@ class ExchangeServer:
         self.quiet = quiet
 
         self.listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # restart without TIME_WAIT pain
+        self.listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listen_sock.setblocking(False)
         self.listen_sock.bind((host, port))
         self.listen_sock.listen(LISTEN_BACKLOG)
 
-        # kqueue only wakes us for fds that actually have work
+
         self.kq = select.kqueue()
         self._kevent_change(
             self.listen_sock.fileno(),
@@ -94,15 +91,15 @@ class ExchangeServer:
             select.KQ_EV_ADD,
         )
 
-        self.clients: dict[int, Client] = {}  # fd -> client
-        self.clients_by_id: dict[int, Client] = {}  # client_id -> client (for BOUGHT/SOLD)
-        self.trader_names: dict[str, int] = {}  # unique LOGIN names
+        self.clients: dict[int, Client] = {}
+        self.clients_by_id: dict[int, Client] = {}
+        self.trader_names: dict[str, int] = {}
 
         self.next_client_id = 1
         self.next_order_id = 0
         self.buys: dict[str, dict[int, deque[Order]]] = {
             inst: {} for inst in INSTRUMENTS
-        }  # instrument -> price -> FIFO queue
+        }
         self.sells: dict[str, dict[int, deque[Order]]] = {
             inst: {} for inst in INSTRUMENTS
         }
@@ -131,11 +128,11 @@ class ExchangeServer:
     def run(self) -> None:
         try:
             while True:
-                events = self.kq.control(None, MAX_KEVENTS)  # blocks until something is ready
+                events = self.kq.control(None, MAX_KEVENTS)
                 for ev in events:
                     fd = ev.ident
                     if ev.flags & select.KQ_EV_ERROR:
-                        # fd went bad (RST, etc.); don't leave it in the maps
+
                         if fd == self.listen_sock.fileno():
                             self._log(f"kqueue error on listen fd: {ev.data}")
                             continue
@@ -171,9 +168,9 @@ class ExchangeServer:
                 self._log(f"accept() failed: {exc}")
                 return
 
-            conn.setblocking(False)  # never sit in recv() on one client
+            conn.setblocking(False)
             try:
-                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # tiny OK/TRADE lines
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
 
@@ -207,7 +204,7 @@ class ExchangeServer:
             return
 
         if not data:
-            # FIN / orderly close -> recv returns b""
+
             self._disconnect(client, "peer_closed")
             return
 
@@ -249,7 +246,7 @@ class ExchangeServer:
             elif command == "UNSUBSCRIBE":
                 self._cmd_unsubscribe(client, parts)
             elif command == "QUIT":
-                self._queue_send(client, ok_line())  # send OK before we drop them
+                self._queue_send(client, ok_line())
                 self._disconnect(client, "quit")
             else:
                 self._queue_send(client, error_line("unknown_command"))
@@ -260,7 +257,7 @@ class ExchangeServer:
         if client.role is None:
             raise ProtocolError("not_logged_in")
         if client.role != role:
-            raise ProtocolError("command_not_allowed")  # traders can't SUBSCRIBE, MD can't BUY
+            raise ProtocolError("command_not_allowed")
 
     def _cmd_login(self, client: Client, parts: list[str]) -> None:
         require_argc(parts, 2, "LOGIN")
@@ -279,7 +276,7 @@ class ExchangeServer:
         require_argc(parts, 2, "SUBSCRIBE")
         instrument = parse_instrument(parts[1])
         if client.role is None:
-            # first SUBSCRIBE also identifies this socket as market-data
+
             client.role = ROLE_MARKET
         self._require_role(client, ROLE_MARKET)
         client.subscriptions.add(instrument)
@@ -311,12 +308,12 @@ class ExchangeServer:
         )
         self.orders[order_id] = order
         self._queue_send(client, f"ORDER_ACCEPTED {order_id}\n")
-        self._match(order)  # exact price only, same instrument
+        self._match(order)
         if order.remaining > 0:
             book = self.buys if side == "BUY" else self.sells
             book[instrument].setdefault(price, deque()).append(order)
         else:
-            self.orders.pop(order_id, None)  # fully filled on arrival, nothing to rest
+            self.orders.pop(order_id, None)
 
     def _cmd_cancel(self, client: Client, parts: list[str]) -> None:
         require_argc(parts, 2, "CANCEL")
@@ -324,7 +321,7 @@ class ExchangeServer:
         order_id = parse_order_id(parts[1])
         order = self.orders.get(order_id)
         if order is None or order.client_id != client.client_id or order.remaining <= 0:
-            raise ProtocolError("order_not_found")  # don't cancel someone else's order
+            raise ProtocolError("order_not_found")
 
         self._remove_from_book(order)
         order.remaining = 0
@@ -350,7 +347,7 @@ class ExchangeServer:
             return
 
         while incoming.remaining > 0 and queue:
-            resting = queue[0]  # FIFO at this exact price
+            resting = queue[0]
             traded = min(incoming.remaining, resting.remaining)
             incoming.remaining -= traded
             resting.remaining -= traded
@@ -387,21 +384,21 @@ class ExchangeServer:
             self._queue_send(buyer, f"BOUGHT {instrument} {quantity} {price}\n")
         if seller is not None and not seller.closed:
             self._queue_send(seller, f"SOLD {instrument} {quantity} {price}\n")
-        # trader can already be gone; the fill still happened, we just skip the notify
+
 
         trade = f"TRADE {instrument} {quantity} {price}\n"
         for other in list(self.clients.values()):
             if other.closed or other.role != ROLE_MARKET:
                 continue
             if instrument in other.subscriptions:
-                self._queue_send(other, trade)  # only people who SUBSCRIBE'd this inst
+                self._queue_send(other, trade)
 
     def _queue_send(self, client: Client, message: str) -> None:
         if client.closed:
             return
         data = encode_line(message) if not message.endswith("\n") else message.encode("utf-8")
         if len(client.send_buf) + len(data) > MAX_SEND_BUF:
-            # slow MD that never reads — drop them instead of eating RAM
+
             self._disconnect(client, "send_buffer_full")
             return
         client.send_buf.extend(data)
@@ -414,7 +411,7 @@ class ExchangeServer:
             try:
                 sent = client.sock.send(client.send_buf)
             except BlockingIOError:
-                # kernel send buffer full; wait for kqueue WRITE
+
                 self._set_write_interest(client, True)
                 return
             except OSError as exc:
@@ -471,7 +468,6 @@ class ExchangeServer:
             client.sock.close()
         except OSError:
             pass
-        # leave resting orders in the book (handout says they survive disconnect)
 
 
     def _shutdown(self) -> None:
@@ -506,7 +502,7 @@ def parse_args(argv: list[str]) -> tuple[str, int, bool, bool]:
         quiet = True
         args.remove("--quiet")
     if os.environ.get("EXCHANGE_DEBUG"):
-        debug = True  # experiment 3 needed this without changing the harness argv
+        debug = True
     if os.environ.get("EXCHANGE_QUIET"):
         quiet = True
 
@@ -530,7 +526,7 @@ def parse_args(argv: list[str]) -> tuple[str, int, bool, bool]:
 
 
 def _raise_nofile(wanted: int = 200000) -> int:
-    # bump ulimit to the hard cap so the bonus generator can actually open fds
+
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if os.geteuid() == 0:
         try:
