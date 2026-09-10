@@ -12,8 +12,8 @@ from typing import Optional
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from protocol import (
-    INSTRUMENTS,
-    LineBuffer,
+    TICKERS,
+    Scratch,
     ProtocolError,
     encode_line,
     error_line,
@@ -26,14 +26,12 @@ from protocol import (
     require_argc,
 )
 
-
-LISTEN_BACKLOG = 8192
-RECV_SIZE = 4096
-MAX_SEND_BUF = 8 * 1024 * 1024
-MAX_KEVENTS = 64
-
-ROLE_TRADER = "trader"
-ROLE_MARKET = "market"
+BACKLOG = 8192
+CHUNK = 4096
+OUT_CAP = 8 * 1024 * 1024
+KQ_BATCH = 64
+AS_TRADER = "trader"
+AS_MD = "market"
 
 if not hasattr(select, "kqueue"):
     sys.stderr.write("This server requires kqueue() (FreeBSD/macOS).\n")
@@ -41,27 +39,27 @@ if not hasattr(select, "kqueue"):
 
 
 @dataclass(slots=True)
-class Order:
-    order_id: int
-    client_id: int
+class Resting:
+    oid: int
+    owner: int
     side: str
-    instrument: str
-    price: int
-    remaining: int
+    ticker: str
+    px: int
+    left: int
 
 
 @dataclass(slots=True)
-class Client:
-    client_id: int
+class Peer:
+    cid: int
     sock: socket.socket
     addr: tuple
-    recv_buf: LineBuffer = field(default_factory=LineBuffer)
-    send_buf: bytearray = field(default_factory=bytearray)
+    inbuf: Scratch = field(default_factory=Scratch)
+    outbuf: bytearray = field(default_factory=bytearray)
     role: Optional[str] = None
     username: Optional[str] = None
-    subscriptions: set[str] = field(default_factory=set)
-    closed: bool = False
-    want_write: bool = False
+    subs: set[str] = field(default_factory=set)
+    dead: bool = False
+    waiting: bool = False
 
 
 class ExchangeServer:
@@ -72,42 +70,29 @@ class ExchangeServer:
         debug: bool = False,
         quiet: bool = False,
     ) -> None:
-        self.host = host
-        self.port = port
         self.debug = debug
         self.quiet = quiet
-
-        self.listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.listen_sock.setblocking(False)
-        self.listen_sock.bind((host, port))
-        self.listen_sock.listen(LISTEN_BACKLOG)
-
-
+        self.bind_host = host
+        self.bind_port = port
+        ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ls.setblocking(False)
+        ls.bind((host, port))
+        ls.listen(BACKLOG)
+        self.ls = ls
         self.kq = select.kqueue()
-        self._kevent_change(
-            self.listen_sock.fileno(),
-            select.KQ_FILTER_READ,
-            select.KQ_EV_ADD,
-        )
-
-        self.clients: dict[int, Client] = {}
-        self.clients_by_id: dict[int, Client] = {}
-        self.trader_names: dict[str, int] = {}
-
-        self.next_client_id = 1
-        self.next_order_id = 0
-        self.buys: dict[str, dict[int, deque[Order]]] = {
-            inst: {} for inst in INSTRUMENTS
-        }
-        self.sells: dict[str, dict[int, deque[Order]]] = {
-            inst: {} for inst in INSTRUMENTS
-        }
-        self.orders: dict[int, Order] = {}
-
+        self._kq_mod(ls.fileno(), select.KQ_FILTER_READ, select.KQ_EV_ADD)
+        self.by_fd: dict[int, Peer] = {}
+        self.by_id: dict[int, Peer] = {}
+        self.taken: dict[str, int] = {}
+        self.next_cid = 1
+        self.next_oid = 0
+        self.bids: dict[str, dict[int, deque[Resting]]] = {t: {} for t in TICKERS}
+        self.asks: dict[str, dict[int, deque[Resting]]] = {t: {} for t in TICKERS}
+        self.live: dict[int, Resting] = {}
         self._log(
             f"Exchange Server listening on {host}:{port} "
-            f"(fd {self.listen_sock.fileno()}, kqueue)",
+            f"(fd {self.ls.fileno()}, kqueue)",
             always=True,
         )
 
@@ -119,7 +104,7 @@ class ExchangeServer:
         if self.debug:
             print(f"[debug] {message}", file=sys.stderr, flush=True)
 
-    def _kevent_change(self, fd: int, filt: int, flags: int) -> None:
+    def _kq_mod(self, fd: int, filt: int, flags: int) -> None:
         try:
             self.kq.control([select.kevent(fd, filt, flags)], 0)
         except OSError:
@@ -128,361 +113,329 @@ class ExchangeServer:
     def run(self) -> None:
         try:
             while True:
-                events = self.kq.control(None, MAX_KEVENTS)
-                for ev in events:
+                evs = self.kq.control(None, KQ_BATCH)
+                for ev in evs:
                     fd = ev.ident
                     if ev.flags & select.KQ_EV_ERROR:
-
-                        if fd == self.listen_sock.fileno():
+                        if fd == self.ls.fileno():
                             self._log(f"kqueue error on listen fd: {ev.data}")
                             continue
-                        client = self.clients.get(fd)
-                        if client is not None:
-                            self._disconnect(client, "kqueue_error")
+                        who = self.by_fd.get(fd)
+                        if who is not None:
+                            self._drop(who, "kqueue_error")
                         continue
-
-                    if fd == self.listen_sock.fileno():
-                        self._accept_loop()
+                    if fd == self.ls.fileno():
+                        self._take_conns()
                         continue
-
-                    client = self.clients.get(fd)
-                    if client is None or client.closed:
+                    who = self.by_fd.get(fd)
+                    if who is None or who.dead:
                         continue
-
                     if ev.filter == select.KQ_FILTER_READ:
-                        self._handle_readable(client)
+                        self._read_peer(who)
                     elif ev.filter == select.KQ_FILTER_WRITE:
-                        self._flush_send(client)
+                        self._drain(who)
         except KeyboardInterrupt:
             self._log("Exchange Server shutting down.", always=True)
         finally:
-            self._shutdown()
+            self._stop()
 
-    def _accept_loop(self) -> None:
+    def _take_conns(self) -> None:
         while True:
             try:
-                conn, addr = self.listen_sock.accept()
+                conn, addr = self.ls.accept()
             except BlockingIOError:
                 return
             except OSError as exc:
                 self._log(f"accept() failed: {exc}")
                 return
-
             conn.setblocking(False)
             try:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
-
-            client_id = self.next_client_id
-            self.next_client_id += 1
-            client = Client(client_id=client_id, sock=conn, addr=addr)
+            cid = self.next_cid
+            self.next_cid += 1
+            who = Peer(cid=cid, sock=conn, addr=addr)
             fd = conn.fileno()
-            self.clients[fd] = client
-            self.clients_by_id[client_id] = client
-            self._kevent_change(fd, select.KQ_FILTER_READ, select.KQ_EV_ADD)
+            self.by_fd[fd] = who
+            self.by_id[cid] = who
+            self._kq_mod(fd, select.KQ_FILTER_READ, select.KQ_EV_ADD)
             if self.quiet:
-                if client_id % 10000 == 0:
+                if cid % 10000 == 0:
                     self._log(
-                        f"Accepted {client_id} connections "
-                        f"({len(self.clients)} currently open)",
+                        f"Accepted {cid} connections "
+                        f"({len(self.by_fd)} currently open)",
                         always=True,
                     )
             else:
                 self._log(
-                    f"Accepted client {client_id} from {addr[0]}:{addr[1]} fd={fd}"
+                    f"Accepted client {cid} from {addr[0]}:{addr[1]} fd={fd}"
                 )
 
-    def _handle_readable(self, client: Client) -> None:
+    def _read_peer(self, who: Peer) -> None:
         try:
-            data = client.sock.recv(RECV_SIZE)
+            chunk = who.sock.recv(CHUNK)
         except BlockingIOError:
             return
         except OSError as exc:
-            self._debug(f"client {client.client_id} recv error: {exc}")
-            self._disconnect(client, "recv_error")
+            self._debug(f"client {who.cid} recv error: {exc}")
+            self._drop(who, "recv_error")
             return
-
-        if not data:
-
-            self._disconnect(client, "peer_closed")
+        if not chunk:
+            # empty read = they sent FIN
+            self._drop(who, "peer_closed")
             return
-
         self._debug(
-            f"client {client.client_id} recv {len(data)} bytes: {data!r}"
+            f"client {who.cid} recv {len(chunk)} bytes: {chunk!r}"
         )
-
         try:
-            messages = client.recv_buf.feed(data)
+            lines = who.inbuf.push(chunk)
         except ProtocolError as exc:
-            self._queue_send(client, error_line(exc.reason))
-            self._disconnect(client, exc.reason)
+            self._put(who, error_line(exc.reason))
+            self._drop(who, exc.reason)
             return
-
-        for message in messages:
-            self._debug(f"client {client.client_id} message: {message!r}")
-            self._handle_message(client, message)
-            if client.closed:
+        for line in lines:
+            self._debug(f"client {who.cid} message: {line!r}")
+            self._do_cmd(who, line)
+            if who.dead:
                 return
 
-    def _handle_message(self, client: Client, line: str) -> None:
+    def _do_cmd(self, who: Peer, line: str) -> None:
         try:
-            command, parts = parse_command(line)
+            cmd, bits = parse_command(line)
         except ProtocolError as exc:
-            self._queue_send(client, error_line(exc.reason))
+            self._put(who, error_line(exc.reason))
             return
-
         try:
-            if command == "LOGIN":
-                self._cmd_login(client, parts)
-            elif command == "BUY":
-                self._cmd_order(client, parts, "BUY")
-            elif command == "SELL":
-                self._cmd_order(client, parts, "SELL")
-            elif command == "CANCEL":
-                self._cmd_cancel(client, parts)
-            elif command == "SUBSCRIBE":
-                self._cmd_subscribe(client, parts)
-            elif command == "UNSUBSCRIBE":
-                self._cmd_unsubscribe(client, parts)
-            elif command == "QUIT":
-                self._queue_send(client, ok_line())
-                self._disconnect(client, "quit")
+            if cmd == "LOGIN":
+                self._login(who, bits)
+            elif cmd == "BUY":
+                self._place(who, bits, "BUY")
+            elif cmd == "SELL":
+                self._place(who, bits, "SELL")
+            elif cmd == "CANCEL":
+                self._cancel(who, bits)
+            elif cmd == "SUBSCRIBE":
+                self._sub(who, bits)
+            elif cmd == "UNSUBSCRIBE":
+                self._unsub(who, bits)
+            elif cmd == "QUIT":
+                self._put(who, ok_line())
+                self._drop(who, "quit")
             else:
-                self._queue_send(client, error_line("unknown_command"))
+                self._put(who, error_line("unknown_command"))
         except ProtocolError as exc:
-            self._queue_send(client, error_line(exc.reason))
+            self._put(who, error_line(exc.reason))
 
-    def _require_role(self, client: Client, role: str) -> None:
-        if client.role is None:
+    def _need_role(self, who: Peer, role: str) -> None:
+        if who.role is None:
             raise ProtocolError("not_logged_in")
-        if client.role != role:
+        if who.role != role:
             raise ProtocolError("command_not_allowed")
 
-    def _cmd_login(self, client: Client, parts: list[str]) -> None:
-        require_argc(parts, 2, "LOGIN")
-        if client.role is not None:
+    def _login(self, who: Peer, bits: list[str]) -> None:
+        require_argc(bits, 2, "LOGIN")
+        if who.role is not None:
             raise ProtocolError("already_identified")
-        username = parse_username(parts[1])
-        if username in self.trader_names:
+        name = parse_username(bits[1])
+        if name in self.taken:
             raise ProtocolError("username_taken")
-        client.role = ROLE_TRADER
-        client.username = username
-        self.trader_names[username] = client.client_id
-        self._queue_send(client, ok_line())
-        self._log(f"Trader {client.client_id} logged in as {username}")
+        who.role = AS_TRADER
+        who.username = name
+        self.taken[name] = who.cid
+        self._put(who, ok_line())
+        self._log(f"Trader {who.cid} logged in as {name}")
 
-    def _cmd_subscribe(self, client: Client, parts: list[str]) -> None:
-        require_argc(parts, 2, "SUBSCRIBE")
-        instrument = parse_instrument(parts[1])
-        if client.role is None:
+    def _sub(self, who: Peer, bits: list[str]) -> None:
+        require_argc(bits, 2, "SUBSCRIBE")
+        ticker = parse_instrument(bits[1])
+        if who.role is None:
+            # first SUBSCRIBE makes this a market data client
+            who.role = AS_MD
+        self._need_role(who, AS_MD)
+        who.subs.add(ticker)
+        self._put(who, ok_line())
 
-            client.role = ROLE_MARKET
-        self._require_role(client, ROLE_MARKET)
-        client.subscriptions.add(instrument)
-        self._queue_send(client, ok_line())
+    def _unsub(self, who: Peer, bits: list[str]) -> None:
+        require_argc(bits, 2, "UNSUBSCRIBE")
+        ticker = parse_instrument(bits[1])
+        self._need_role(who, AS_MD)
+        who.subs.discard(ticker)
+        self._put(who, ok_line())
 
-    def _cmd_unsubscribe(self, client: Client, parts: list[str]) -> None:
-        require_argc(parts, 2, "UNSUBSCRIBE")
-        instrument = parse_instrument(parts[1])
-        self._require_role(client, ROLE_MARKET)
-        client.subscriptions.discard(instrument)
-        self._queue_send(client, ok_line())
-
-    def _cmd_order(self, client: Client, parts: list[str], side: str) -> None:
-        require_argc(parts, 4, side)
-        self._require_role(client, ROLE_TRADER)
-        instrument = parse_instrument(parts[1])
-        quantity = parse_positive_int(parts[2], "quantity")
-        price = parse_positive_int(parts[3], "price")
-
-        order_id = self.next_order_id
-        self.next_order_id += 1
-        order = Order(
-            order_id=order_id,
-            client_id=client.client_id,
+    def _place(self, who: Peer, bits: list[str], side: str) -> None:
+        require_argc(bits, 4, side)
+        self._need_role(who, AS_TRADER)
+        ticker = parse_instrument(bits[1])
+        qty = parse_positive_int(bits[2], "quantity")
+        px = parse_positive_int(bits[3], "price")
+        oid = self.next_oid
+        self.next_oid += 1
+        ord_ = Resting(
+            oid=oid,
+            owner=who.cid,
             side=side,
-            instrument=instrument,
-            price=price,
-            remaining=quantity,
+            ticker=ticker,
+            px=px,
+            left=qty,
         )
-        self.orders[order_id] = order
-        self._queue_send(client, f"ORDER_ACCEPTED {order_id}\n")
-        self._match(order)
-        if order.remaining > 0:
-            book = self.buys if side == "BUY" else self.sells
-            book[instrument].setdefault(price, deque()).append(order)
+        self.live[oid] = ord_
+        self._put(who, f"ORDER_ACCEPTED {oid}\n")
+        self._fill(ord_)
+        if ord_.left > 0:
+            book = self.bids if side == "BUY" else self.asks
+            book[ticker].setdefault(px, deque()).append(ord_)
         else:
-            self.orders.pop(order_id, None)
+            self.live.pop(oid, None)
 
-    def _cmd_cancel(self, client: Client, parts: list[str]) -> None:
-        require_argc(parts, 2, "CANCEL")
-        self._require_role(client, ROLE_TRADER)
-        order_id = parse_order_id(parts[1])
-        order = self.orders.get(order_id)
-        if order is None or order.client_id != client.client_id or order.remaining <= 0:
+    def _cancel(self, who: Peer, bits: list[str]) -> None:
+        require_argc(bits, 2, "CANCEL")
+        self._need_role(who, AS_TRADER)
+        oid = parse_order_id(bits[1])
+        ord_ = self.live.get(oid)
+        if ord_ is None or ord_.owner != who.cid or ord_.left <= 0:
             raise ProtocolError("order_not_found")
+        self._yank(ord_)
+        ord_.left = 0
+        self.live.pop(oid, None)
+        self._put(who, f"ORDER_CANCELLED {oid}\n")
 
-        self._remove_from_book(order)
-        order.remaining = 0
-        self.orders.pop(order_id, None)
-        self._queue_send(client, f"ORDER_CANCELLED {order_id}\n")
-
-    def _remove_from_book(self, order: Order) -> None:
-        book = self.buys if order.side == "BUY" else self.sells
-        queue = book[order.instrument].get(order.price)
-        if not queue:
+    def _yank(self, ord_: Resting) -> None:
+        book = self.bids if ord_.side == "BUY" else self.asks
+        q = book[ord_.ticker].get(ord_.px)
+        if not q:
             return
         try:
-            queue.remove(order)
+            q.remove(ord_)
         except ValueError:
             return
-        if not queue:
-            del book[order.instrument][order.price]
+        if not q:
+            del book[ord_.ticker][ord_.px]
 
-    def _match(self, incoming: Order) -> None:
-        opposite = self.sells if incoming.side == "BUY" else self.buys
-        queue = opposite[incoming.instrument].get(incoming.price)
-        if not queue:
+    def _fill(self, fresh: Resting) -> None:
+        # only match same ticker at the exact same price
+        other = self.asks if fresh.side == "BUY" else self.bids
+        q = other[fresh.ticker].get(fresh.px)
+        if not q:
             return
+        while fresh.left > 0 and q:
+            old = q[0]
+            n = min(fresh.left, old.left)
+            fresh.left -= n
+            old.left -= n
+            buy_id = fresh.owner if fresh.side == "BUY" else old.owner
+            sell_id = fresh.owner if fresh.side == "SELL" else old.owner
+            self._shout(buy_id, sell_id, fresh.ticker, n, fresh.px)
+            if old.left == 0:
+                q.popleft()
+                self.live.pop(old.oid, None)
+        if not q:
+            other[fresh.ticker].pop(fresh.px, None)
 
-        while incoming.remaining > 0 and queue:
-            resting = queue[0]
-            traded = min(incoming.remaining, resting.remaining)
-            incoming.remaining -= traded
-            resting.remaining -= traded
-
-            buyer_id = incoming.client_id if incoming.side == "BUY" else resting.client_id
-            seller_id = incoming.client_id if incoming.side == "SELL" else resting.client_id
-
-            self._notify_execution(
-                buyer_id,
-                seller_id,
-                incoming.instrument,
-                traded,
-                incoming.price,
-            )
-
-            if resting.remaining == 0:
-                queue.popleft()
-                self.orders.pop(resting.order_id, None)
-
-        if not queue:
-            opposite[incoming.instrument].pop(incoming.price, None)
-
-    def _notify_execution(
+    def _shout(
         self,
-        buyer_id: int,
-        seller_id: int,
-        instrument: str,
-        quantity: int,
-        price: int,
+        buy_id: int,
+        sell_id: int,
+        ticker: str,
+        qty: int,
+        px: int,
     ) -> None:
-        buyer = self.clients_by_id.get(buyer_id)
-        seller = self.clients_by_id.get(seller_id)
-        if buyer is not None and not buyer.closed:
-            self._queue_send(buyer, f"BOUGHT {instrument} {quantity} {price}\n")
-        if seller is not None and not seller.closed:
-            self._queue_send(seller, f"SOLD {instrument} {quantity} {price}\n")
-
-
-        trade = f"TRADE {instrument} {quantity} {price}\n"
-        for other in list(self.clients.values()):
-            if other.closed or other.role != ROLE_MARKET:
+        buyer = self.by_id.get(buy_id)
+        seller = self.by_id.get(sell_id)
+        if buyer is not None and not buyer.dead:
+            self._put(buyer, f"BOUGHT {ticker} {qty} {px}\n")
+        if seller is not None and not seller.dead:
+            self._put(seller, f"SOLD {ticker} {qty} {px}\n")
+        note = f"TRADE {ticker} {qty} {px}\n"
+        for p in list(self.by_fd.values()):
+            if p.dead or p.role != AS_MD:
                 continue
-            if instrument in other.subscriptions:
-                self._queue_send(other, trade)
+            if ticker in p.subs:
+                self._put(p, note)
 
-    def _queue_send(self, client: Client, message: str) -> None:
-        if client.closed:
+    def _put(self, who: Peer, message: str) -> None:
+        if who.dead:
             return
         data = encode_line(message) if not message.endswith("\n") else message.encode("utf-8")
-        if len(client.send_buf) + len(data) > MAX_SEND_BUF:
-
-            self._disconnect(client, "send_buffer_full")
+        if len(who.outbuf) + len(data) > OUT_CAP:
+            self._drop(who, "send_buffer_full")
             return
-        client.send_buf.extend(data)
-        self._flush_send(client)
+        who.outbuf.extend(data)
+        self._drain(who)
 
-    def _flush_send(self, client: Client) -> None:
-        if client.closed:
+    def _drain(self, who: Peer) -> None:
+        if who.dead:
             return
-        while client.send_buf:
+        while who.outbuf:
             try:
-                sent = client.sock.send(client.send_buf)
+                n = who.sock.send(who.outbuf)
             except BlockingIOError:
-
-                self._set_write_interest(client, True)
+                self._watch_write(who, True)
                 return
             except OSError as exc:
-                self._debug(f"client {client.client_id} send error: {exc}")
-                self._disconnect(client, "send_error")
+                self._debug(f"client {who.cid} send error: {exc}")
+                self._drop(who, "send_error")
                 return
-            if sent <= 0:
-                self._disconnect(client, "send_zero")
+            if n <= 0:
+                self._drop(who, "send_zero")
                 return
-            del client.send_buf[:sent]
+            del who.outbuf[:n]
+        self._watch_write(who, False)
 
-        self._set_write_interest(client, False)
-
-    def _set_write_interest(self, client: Client, wanted: bool) -> None:
-        if client.closed or client.want_write == wanted:
+    def _watch_write(self, who: Peer, wanted: bool) -> None:
+        if who.dead or who.waiting == wanted:
             return
         try:
-            fd = client.sock.fileno()
+            fd = who.sock.fileno()
         except OSError:
             return
         flags = select.KQ_EV_ADD if wanted else select.KQ_EV_DELETE
-        self._kevent_change(fd, select.KQ_FILTER_WRITE, flags)
-        client.want_write = wanted
+        self._kq_mod(fd, select.KQ_FILTER_WRITE, flags)
+        who.waiting = wanted
 
-    def _disconnect(self, client: Client, reason: str) -> None:
-        if client.closed:
+    def _drop(self, who: Peer, reason: str) -> None:
+        if who.dead:
             return
-        client.closed = True
+        who.dead = True
         if not self.quiet:
             self._log(
-                f"Disconnect client {client.client_id} "
-                f"({client.username or client.role or 'unidentified'}): {reason}"
+                f"Disconnect client {who.cid} "
+                f"({who.username or who.role or 'unidentified'}): {reason}"
             )
-
         try:
-            fd = client.sock.fileno()
+            fd = who.sock.fileno()
         except OSError:
             fd = -1
         if fd >= 0:
-            self._kevent_change(fd, select.KQ_FILTER_READ, select.KQ_EV_DELETE)
-            if client.want_write:
-                self._kevent_change(fd, select.KQ_FILTER_WRITE, select.KQ_EV_DELETE)
-            client.want_write = False
-
-        if client.username is not None:
-            current = self.trader_names.get(client.username)
-            if current == client.client_id:
-                del self.trader_names[client.username]
-
-        self.clients.pop(fd, None)
-        self.clients_by_id.pop(client.client_id, None)
-
+            self._kq_mod(fd, select.KQ_FILTER_READ, select.KQ_EV_DELETE)
+            if who.waiting:
+                self._kq_mod(fd, select.KQ_FILTER_WRITE, select.KQ_EV_DELETE)
+            who.waiting = False
+        if who.username is not None:
+            cur = self.taken.get(who.username)
+            if cur == who.cid:
+                del self.taken[who.username]
+        self.by_fd.pop(fd, None)
+        self.by_id.pop(who.cid, None)
         try:
-            client.sock.close()
+            who.sock.close()
         except OSError:
             pass
+        # resting orders stay on the book after they disconnect
 
-
-    def _shutdown(self) -> None:
-        for client in list(self.clients.values()):
-            self._disconnect(client, "server_shutdown")
+    def _stop(self) -> None:
+        for who in list(self.by_fd.values()):
+            self._drop(who, "server_shutdown")
         try:
-            self._kevent_change(
-                self.listen_sock.fileno(),
+            self._kq_mod(
+                self.ls.fileno(),
                 select.KQ_FILTER_READ,
                 select.KQ_EV_DELETE,
             )
         except OSError:
             pass
         try:
-            self.listen_sock.close()
+            self.ls.close()
         except OSError:
             pass
         try:
@@ -505,14 +458,12 @@ def parse_args(argv: list[str]) -> tuple[str, int, bool, bool]:
         debug = True
     if os.environ.get("EXCHANGE_QUIET"):
         quiet = True
-
     if len(args) != 2:
         print(
             f"Usage: {sys.argv[0]} [--debug] [--quiet] <host> <port>",
             file=sys.stderr,
         )
         sys.exit(2)
-
     host = args[0]
     try:
         port = int(args[1])
@@ -526,7 +477,6 @@ def parse_args(argv: list[str]) -> tuple[str, int, bool, bool]:
 
 
 def _raise_nofile(wanted: int = 200000) -> int:
-
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if os.geteuid() == 0:
         try:
@@ -551,8 +501,7 @@ def main() -> None:
     host, port, debug, quiet = parse_args(sys.argv[1:])
     if quiet:
         print(f"RLIMIT_NOFILE={nfiles}", flush=True)
-    server = ExchangeServer(host, port, debug=debug, quiet=quiet)
-    server.run()
+    ExchangeServer(host, port, debug=debug, quiet=quiet).run()
 
 
 if __name__ == "__main__":

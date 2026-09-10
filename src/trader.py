@@ -5,7 +5,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from client_io import connect, run_session
+from client_io import chat_loop, connect
 from protocol import ProtocolError, parse_username
 
 
@@ -20,24 +20,22 @@ def usage() -> None:
 def main() -> None:
     if len(sys.argv) != 4:
         usage()
-
     host = sys.argv[1]
     try:
         port = int(sys.argv[2])
     except ValueError:
         usage()
     try:
-        username = parse_username(sys.argv[3])
+        who = parse_username(sys.argv[3])
     except ProtocolError as exc:
         print(f"Invalid username: {exc.reason}", file=sys.stderr)
         sys.exit(2)
-
-    sock = connect(host, port)
-    print(f"Connected to {host}:{port} as trader {username}.", flush=True)
+    s = connect(host, port)
+    print(f"Connected to {host}:{port} as trader {who}.", flush=True)
     print("Type protocol messages (BUY, SELL, CANCEL, QUIT).", flush=True)
-    run_session(sock, initial_commands=[f"LOGIN {username}"])
+    chat_loop(s, warmup=[f"LOGIN {who}"])
     try:
-        sock.close()
+        s.close()
     except OSError:
         pass
 

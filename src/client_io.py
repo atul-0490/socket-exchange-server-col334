@@ -6,82 +6,73 @@ import sys
 
 
 def connect(host: str, port: int) -> socket.socket:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.connect((host, port))
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    return sock
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.connect((host, port))
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return s
 
 
-def send_line(sock: socket.socket, line: str) -> None:
-    if not line.endswith("\n"):
-        line += "\n"
-    sock.sendall(line.encode("utf-8"))
+def put_msg(s: socket.socket, text: str) -> None:
+    payload = text if text.endswith("\n") else text + "\n"
+    s.sendall(payload.encode("utf-8"))
 
 
-def run_session(
-    sock: socket.socket,
-    initial_commands: list[str] | None = None,
+def _pop_lines(buf: bytearray) -> list[str]:
+    out = []
+    while True:
+        n = buf.find(b"\n")
+        if n < 0:
+            return out
+        out.append(bytes(buf[:n]).decode("utf-8", errors="replace").rstrip("\r"))
+        del buf[: n + 1]
+
+
+def chat_loop(
+    s: socket.socket,
+    warmup: list[str] | None = None,
 ) -> None:
-    stdin_fd = sys.stdin.fileno()
-    sock_fd = sock.fileno()
-    recv_buf = bytearray()
-
-    for command in initial_commands or []:
-        send_line(sock, command)
-
+    kbd = sys.stdin.fileno()
+    net = s.fileno()
+    buf = bytearray()
+    for text in warmup or []:
+        put_msg(s, text)
     try:
         while True:
-
-            readable, _, _ = select.select([stdin_fd, sock_fd], [], [])
-
-            if sock_fd in readable:
+            # wait for typing or a server line
+            ready, _, _ = select.select([kbd, net], [], [])
+            if net in ready:
                 try:
-                    data = sock.recv(4096)
+                    chunk = s.recv(4096)
                 except OSError as exc:
                     print(f"Connection error: {exc}", file=sys.stderr)
                     return
-                if not data:
+                if not chunk:
                     print("Server closed the connection.")
                     return
-                recv_buf.extend(data)
-                while True:
-
-                    idx = recv_buf.find(b"\n")
-                    if idx < 0:
-                        break
-                    line = bytes(recv_buf[:idx]).decode("utf-8", errors="replace").rstrip("\r")
-                    del recv_buf[: idx + 1]
-                    print(line, flush=True)
-
-            if stdin_fd in readable:
-                line = sys.stdin.readline()
-                if line == "":
-
-                    send_line(sock, "QUIT")
+                buf.extend(chunk)
+                for row in _pop_lines(buf):
+                    print(row, flush=True)
+            if kbd in ready:
+                typed = sys.stdin.readline()
+                if typed == "":
+                    put_msg(s, "QUIT")
                     return
-                line = line.rstrip("\r\n")
-                if not line:
+                typed = typed.rstrip("\r\n")
+                if not typed:
                     continue
-                send_line(sock, line)
-                if line.split()[:1] == ["QUIT"]:
-
-                    sock.settimeout(1.0)
+                put_msg(s, typed)
+                if typed.split()[:1] == ["QUIT"]:
+                    s.settimeout(1.0)
                     try:
-                        extra = sock.recv(4096)
-                        recv_buf.extend(extra)
+                        buf.extend(s.recv(4096))
                     except OSError:
                         pass
-                    while True:
-                        idx = recv_buf.find(b"\n")
-                        if idx < 0:
-                            break
-                        out = bytes(recv_buf[:idx]).decode("utf-8", errors="replace").rstrip("\r")
-                        del recv_buf[: idx + 1]
-                        print(out, flush=True)
+                    for row in _pop_lines(buf):
+                        print(row, flush=True)
                     return
     except KeyboardInterrupt:
         try:
-            send_line(sock, "QUIT")
+            put_msg(s, "QUIT")
         except OSError:
             pass
         print()

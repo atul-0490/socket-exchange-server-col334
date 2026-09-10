@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import argparse
 import os
 import resource
 import signal
@@ -16,8 +15,7 @@ SOURCE_PORT_MAX = 65535
 
 
 def discover_source_ips() -> list[str]:
-
-    ips: list[str] = []
+    found: list[str] = []
     try:
         out = subprocess.check_output(["ifconfig", "-a"], text=True)
     except (OSError, subprocess.CalledProcessError):
@@ -30,19 +28,17 @@ def discover_source_ips() -> list[str]:
         parts = line.split()
         if len(parts) >= 2 and parts[1] != "0.0.0.0":
             ip = parts[1]
-            if ip not in ips:
-                ips.append(ip)
-
-    if "127.0.0.1" in ips:
-        ips.remove("127.0.0.1")
-        ips.insert(0, "127.0.0.1")
-    elif "127.0.0.1" not in ips:
-        ips.insert(0, "127.0.0.1")
-    return ips
+            if ip not in found:
+                found.append(ip)
+    if "127.0.0.1" in found:
+        found.remove("127.0.0.1")
+        found.insert(0, "127.0.0.1")
+    elif "127.0.0.1" not in found:
+        found.insert(0, "127.0.0.1")
+    return found
 
 
 def iter_source_endpoints(dest_host: str, dest_port: int, source_ips: list[str]):
-
     for ip in source_ips:
         for port in range(SOURCE_PORT_MIN, SOURCE_PORT_MAX + 1):
             if ip == dest_host and port == dest_port:
@@ -124,8 +120,7 @@ class IdleClientPool:
         while self.count < target:
             if not self.connect_one():
                 break
-
-
+            # after ~20k, pause a bit so the listen queue doesn't drop SYNs
             if self.count >= 20000 and self.count % 50 == 0:
                 time.sleep(0.01)
             if progress_every and self.count % progress_every == 0:
@@ -146,26 +141,34 @@ class IdleClientPool:
         self.sockets.clear()
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Open and hold idle TCP connections to the Exchange Server."
+def parse_args() -> tuple[str, int, int, float]:
+    argv = sys.argv[1:]
+    hold = 0.0
+    if "--hold-seconds" in argv:
+        i = argv.index("--hold-seconds")
+        try:
+            hold = float(argv[i + 1])
+        except (IndexError, ValueError):
+            print("need a number after --hold-seconds", file=sys.stderr)
+            sys.exit(2)
+        del argv[i:i + 2]
+    if len(argv) != 3:
+        print(
+            f"Usage: {sys.argv[0]} <host> <port> <count> [--hold-seconds N]",
+            file=sys.stderr,
         )
-    )
-    parser.add_argument("host")
-    parser.add_argument("port", type=int)
-    parser.add_argument("count", type=int)
-    parser.add_argument(
-        "--hold-seconds",
-        type=float,
-        default=0.0,
-        help="Hold connections this many seconds then exit (0 = until Ctrl-C)",
-    )
-    return parser.parse_args()
+        sys.exit(2)
+    host = argv[0]
+    try:
+        port = int(argv[1])
+        n = int(argv[2])
+    except ValueError:
+        print("port and count must be integers", file=sys.stderr)
+        sys.exit(2)
+    return host, port, n, hold
 
 
 def _raise_nofile(wanted: int = 200000) -> int:
-
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if os.geteuid() == 0:
         try:
@@ -186,29 +189,29 @@ def _raise_nofile(wanted: int = 200000) -> int:
 
 
 def main() -> None:
-    args = parse_args()
-    if args.count < 1:
+    host, port, n, hold = parse_args()
+    if n < 1:
         print("count must be positive", file=sys.stderr)
         sys.exit(2)
 
     nfiles = _raise_nofile()
-    pool = IdleClientPool(args.host, args.port)
+    pool = IdleClientPool(host, port)
 
     print(f"RLIMIT_NOFILE={nfiles}")
     print(f"Source IPs: {', '.join(pool.source_ips)}")
-    print(f"Connecting {args.count} idle TCP clients to {args.host}:{args.port}")
+    print(f"Connecting {n} idle TCP clients to {host}:{port}")
     print("No application-level data will be sent.")
     print()
 
     try:
-        opened = pool.connect_many(args.count)
+        opened = pool.connect_many(n)
     except KeyboardInterrupt:
         opened = pool.count
         print("\nInterrupted.")
 
     print()
     print(f"Established {opened} idle connections.")
-    if opened < args.count:
+    if opened < n:
         print(f"Stopped early: {pool.last_error}")
         print("The sockets that did connect are still being held.")
 
@@ -218,9 +221,9 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _stop)
 
     try:
-        if args.hold_seconds > 0:
-            print(f"Holding for {args.hold_seconds:.0f} seconds...")
-            time.sleep(args.hold_seconds)
+        if hold > 0:
+            print(f"Holding for {hold:.0f} seconds...")
+            time.sleep(hold)
         else:
             print("Holding connections. Press Ctrl-C to close them.")
             while True:
@@ -231,7 +234,7 @@ def main() -> None:
         pool.close()
         print("Done.")
 
-    sys.exit(0 if opened >= args.count else 1)
+    sys.exit(0 if opened >= n else 1)
 
 
 if __name__ == "__main__":

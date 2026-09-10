@@ -5,8 +5,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from client_io import connect, run_session
-from protocol import INSTRUMENTS, ProtocolError, parse_instrument
+from client_io import chat_loop, connect
+from protocol import TICKERS, ProtocolError, parse_instrument
 
 
 def usage() -> None:
@@ -15,7 +15,7 @@ def usage() -> None:
         file=sys.stderr,
     )
     print(
-        f"Instruments: {' '.join(sorted(INSTRUMENTS))}",
+        f"Instruments: {' '.join(sorted(TICKERS))}",
         file=sys.stderr,
     )
     sys.exit(2)
@@ -24,35 +24,30 @@ def usage() -> None:
 def main() -> None:
     if len(sys.argv) < 3:
         usage()
-
     host = sys.argv[1]
     try:
         port = int(sys.argv[2])
     except ValueError:
         usage()
-
-    instruments: list[str] = []
-    for token in sys.argv[3:]:
+    want: list[str] = []
+    for tok in sys.argv[3:]:
         try:
-            instruments.append(parse_instrument(token))
+            want.append(parse_instrument(tok))
         except ProtocolError as exc:
-            print(f"Invalid instrument {token!r}: {exc.reason}", file=sys.stderr)
+            print(f"Invalid instrument {tok!r}: {exc.reason}", file=sys.stderr)
             sys.exit(2)
-
-    sock = connect(host, port)
+    s = connect(host, port)
     print(f"Connected to {host}:{port} as market-data client.", flush=True)
-    if instruments:
+    if want:
         print(
-            "Subscribing to: " + ", ".join(instruments),
+            "Subscribing to: " + ", ".join(want),
             flush=True,
         )
     print("Type SUBSCRIBE / UNSUBSCRIBE / QUIT. Incoming TRADEs print here.", flush=True)
-
-
-    initial = [f"SUBSCRIBE {inst}" for inst in instruments]
-    run_session(sock, initial_commands=initial)
+    start = [f"SUBSCRIBE {t}" for t in want]
+    chat_loop(s, warmup=start)
     try:
-        sock.close()
+        s.close()
     except OSError:
         pass
 
